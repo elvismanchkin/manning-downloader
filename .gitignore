@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.env
+cookies*
+*.log
+*.part
+.cache.json
+manifest.json
+manning-library.json
+library/

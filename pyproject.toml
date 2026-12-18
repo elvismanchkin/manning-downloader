@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manning-downloader"
+version = "0.1.0"
+description = "Resumable Python CLI for backing up owned Manning Publications ebooks, audio, and code samples"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Elvis Manchkin" }]
+dependencies = [
+    "curl_cffi>=0.7.0",
+    "beautifulsoup4>=4.12.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/elvismanchkin/manning-downloader"
+Repository = "https://github.com/elvismanchkin/manning-downloader"
+Issues = "https://github.com/elvismanchkin/manning-downloader/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+manning-dl = "manning_downloader.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["manning_downloader*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
