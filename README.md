@@ -7,9 +7,9 @@ Inspired by the Manning dashboard protocol documented in [federico-moran/manning
 ## Features
 
 - **All formats by default** (`pdf`, `epub`, `epub3`, `kindle`, `audio`, `supplement`), including dual `EPUB` + `EPUB3` when a title offers both, and S3 code archives attached to books or liveVideos. External GitHub code links are recorded in `manifest.json`.
-- **Per-book folder layout** (`<book_slug>/<Title>.<ext>`) by default, or `--flat` for single-folder storage.
+- **Per-book folder layout with release/update years & MEAP versions**: `<book_slug>_<year>/<Title> (<year>).<ext>` (or `(<year>, upd <upd_year>)` when updated in a later year, and `<book_slug>_meap/<Title> (MEAP vN, <year>).<ext>` for active MEAPs). Use `--no-year` to omit year/MEAP tags or `--flat` for single-folder storage.
 - **Structural file validation** on every download before atomic rename (`PDF` `%%EOF`, `EPUB` `mimetype`, `Kindle` `BOOKMOBI`, `ZIP`, `7z`, `GZIP` trailer size, `MP3`/`M4B`), since Manning does not expose `Content-Length` or checksums.
-- **Idempotent resume & integrity manifest**: tracks SHA-256, bytes, version, and ISBN (extracted from EPUB OPF metadata or optional `--fetch-catalog`) in `manifest.json`, with `--skip-existing`, `--update` (archives prior MEAP versions), `--dry-run`, and offline `--verify-only`.
+- **Idempotent resume, MEAP updates & integrity manifest**: fetches Manning's public catalog by default (under `curl_cffi` Chrome impersonation + polite 5s pause) to track `published_date`, `last_updated`, `meap_start`, `version`, `isbn`, `sha256`, and `nextEdition` in `manifest.json`. Supports `--skip-existing`, `--rename-existing`, `--check-updates`, `--update` (keeps prior MEAP/book versions archived alongside new downloads), `--dry-run`, and offline `--verify-only`.
 - **Chrome TLS/HTTP2 impersonation** (`curl_cffi` with `impersonate="chrome"`) and polite pacing (`--delay 5.0` default) to avoid bot-filter blocks.
 - **Host-scoped auth**: `JSESSIONID` is sent only to `www.manning.com` and never to S3 code downloads.
 
@@ -75,8 +75,14 @@ chmod 600 cookies.txt
 # Download only PDF and EPUB
 .venv/bin/manning-dl -c cookies.txt -l ./library -f pdf,epub
 
-# Re-download updated MEAPs / newer versions (archives prior file with version tag)
+# Inspect release years, active MEAP versions, available updates, and newer editions
+.venv/bin/manning-dl -c cookies.txt -l ./library --check-updates
+
+# Re-download updated MEAPs / newer versions (preserves prior file alongside new)
 .venv/bin/manning-dl -c cookies.txt -l ./library --update
+
+# Rename an older library in place to add year/MEAP tags without re-downloading
+.venv/bin/manning-dl -c cookies.txt -l ./library --rename-existing
 
 # Verify downloaded files offline against manifest.json SHA-256 hashes
 .venv/bin/manning-dl -l ./library --verify-only
@@ -107,15 +113,18 @@ Then run:
 | `-l`, `--library-path` | *(required)* | Target folder for books, `manifest.json`, and `manning-library.json`. |
 | `-f`, `--formats` | `pdf,epub,epub3,kindle,audio,supplement` | Comma-separated formats to include (repeatable). |
 | `--plain-epub` | off | Download only standard `EPUB` and skip `EPUB3`. |
-| `--flat` | off | Save all files directly in `--library-path` instead of `<book_slug>/` subfolders. |
+| `--flat` | off | Save all files directly in `--library-path` instead of per-book folders. |
+| `--no-year` | off | Omit release/update year and MEAP version tags from folder and file names. |
 | `--skip-existing` / `--no-skip-existing` | on | Skip valid files already on disk and record them into `manifest.json`. |
-| `--update` | off | Re-download items whose MEAP version or catalog date changed (archives prior copy). |
-| `--dry-run` | off | Fetch bookshelf and print plan without creating folders or writing files. |
+| `--update` | off | Re-download items whose MEAP version or catalog update date changed (keeps prior copy alongside new). |
+| `--rename-existing` | off | Rename already-downloaded folders/files in place to current year/MEAP naming without re-downloading. |
+| `--check-updates` | off | Print release years, active MEAP versions, available updates, and newer editions without downloading. |
+| `--dry-run` | off | Fetch bookshelf/catalog and print plan without creating folders or writing files. |
 | `-k`, `--book` | all | Filter by product ID, slug, or case-insensitive title substring (repeatable). |
 | `--max-downloads N` | unlimited | Stop after downloading `N` files. |
 | `--delay SEC` | `5.0` | Polite pause in seconds between requests/downloads. |
 | `--retries N` | `3` | Retry count for transient `429`/`5xx`/network errors (fails fast on `Connection refused`). |
-| `--fetch-catalog` | off | Also query Manning's public catalog endpoint for extra ISBN/update metadata. |
+| `--fetch-catalog` / `--no-fetch-catalog` | on | Query Manning's public catalog endpoint for release/update dates, ISBNs, and newer editions. |
 | `--progress` | off | Show per-file downloaded MB progress on stderr. |
 | `--verify-only` | off | Offline SHA-256 verification against `manifest.json` + stray `.part` detection. |
 
@@ -125,11 +134,14 @@ Then run:
 <library-path>/
 ├── manifest.json
 ├── manning-library.json
-├── modern_c_third_edition/
-│   ├── Modern C, Third Edition.pdf
-│   ├── Modern C, Third Edition.epub
-│   ├── Modern C, Third Edition (EPUB3).epub
-│   └── Modern C, Third Edition - code.zip
+├── modern_c_third_edition_2025/
+│   ├── Modern C, Third Edition (2025).pdf
+│   ├── Modern C, Third Edition (2025).epub
+│   ├── Modern C, Third Edition (2025) (EPUB3).epub
+│   └── Modern C, Third Edition (2025) - code.zip
+├── think_distributed_systems_2025/
+│   ├── Think Distributed Systems (2025, upd 2026).pdf
+│   └── Think Distributed Systems (2025, upd 2026).epub
 └── ...
 ```
 

@@ -16,6 +16,7 @@ from manning_downloader.client import ManningAuthError, ManningBlockedError, Man
 from manning_downloader.parser import (
     build_plan,
     enrich_with_catalog,
+    item_filename_tag,
     parse_bookshelf,
     safe_filename,
     slugify_folder,
@@ -105,23 +106,32 @@ SAMPLE_CATALOG = [
         "id": 1001,
         "title": "Tidy Testing in Action, Second Edition",
         "isbn": "9781617299995",
+        "publishedDate": "2024-05-02T00:00:00Z",
         "lastSignificantDate": "2025-11-02T00:00:00Z",
+        "meapStart": "2023-01-10T00:00:00Z",
         "subtitle": "Clean patterns",
         "tags": ["testing", "python"],
+        "nextEdition": 9999,
     },
     {
         "id": 2002,
         "title": "Agents & Tools: A Field Guide",
         "isbn": "1617299995",
+        "expectedPublishDate": "2026-10-15T00:00:00Z",
         "lastSignificantDate": "2026-07-14T00:00:00Z",
+        "meapStart": "2025-09-01T00:00:00Z",
         "tags": ["ai"],
+    },
+    {
+        "id": 9999,
+        "title": "Tidy Testing in Action, Third Edition",
     },
 ]
 
 
-def _write_valid_pdf(path: Path) -> None:
+def _write_valid_pdf(path: Path, body: bytes = b"1 0 obj\n<<>>\nendobj\n") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n")
+    path.write_bytes(b"%PDF-1.7\n" + body + b"%%EOF\n")
 
 
 def _write_valid_epub(path: Path, isbn: str | None = None) -> None:
@@ -171,7 +181,12 @@ def test_parse_bookshelf_and_catalog_enrichment() -> None:
     assert b1.audio_url == "https://www.manning.com/dashboard/downloadAudio?externalId=tidy1"
     assert b1.in_catalog is True
     assert b1.isbn == "9781617299995"
+    assert b1.published_date == "2024-05-02"
     assert b1.last_updated == "2025-11-02"
+    assert b1.meap_start == "2023-01-10"
+    assert b1.next_edition == 9999
+    assert b1.next_edition_title == "Tidy Testing in Action, Third Edition"
+    assert b1.next_edition_owned is False
 
     assert b2.id == 2002
     assert b2.authors == "René Muster"
@@ -185,69 +200,185 @@ def test_parse_bookshelf_and_catalog_enrichment() -> None:
     assert b3.in_catalog is False
 
 
-def test_naming_and_plan_all_formats_per_book_subfolder(tmp_path: Path) -> None:
+def test_naming_and_plan_year_and_meap_tags(tmp_path: Path) -> None:
     items = enrich_with_catalog(parse_bookshelf(SAMPLE_BOOKSHELF_HTML), SAMPLE_CATALOG)
-    assert slugify_folder(items[0]) == "tidy_testing_in_action_second_edition"
+    assert slugify_folder(items[0]) == "tidy_testing_in_action_second_edition_2024"
+    assert slugify_folder(items[1]) == "agents_and_tools_meap"
+    assert item_filename_tag(items[0]) == "(2024, upd 2025)"
+    assert item_filename_tag(items[1]) == "(MEAP v12, 2026)"
     assert safe_filename("Agents & Tools: A Field Guide") == "Agents & Tools - A Field Guide"
+
+    # Same release & update year -> only single year shown
+    same_year_catalog = [{**SAMPLE_CATALOG[0], "lastSignificantDate": "2024-08-01T00:00:00Z"}]
+    same_year_items = enrich_with_catalog(parse_bookshelf(SAMPLE_BOOKSHELF_HTML), same_year_catalog)
+    assert item_filename_tag(same_year_items[0]) == "(2024)"
 
     plan = build_plan(items, library_dir=tmp_path)
     by_key = {p.manifest_key: p for p in plan}
 
     assert by_key["1001|pdf"].rel_path == (
-        "tidy_testing_in_action_second_edition/Tidy Testing in Action, Second Edition.pdf"
+        "tidy_testing_in_action_second_edition_2024/Tidy Testing in Action, Second Edition (2024, upd 2025).pdf"
     )
     assert by_key["1001|kindle"].rel_path == (
-        "tidy_testing_in_action_second_edition/Tidy Testing in Action, Second Edition.mobi"
+        "tidy_testing_in_action_second_edition_2024/Tidy Testing in Action, Second Edition (2024, upd 2025).mobi"
     )
     assert by_key["1001|audio"].rel_path == (
-        "tidy_testing_in_action_second_edition/Tidy Testing in Action, Second Edition - audio.zip"
+        "tidy_testing_in_action_second_edition_2024/Tidy Testing in Action, Second Edition (2024, upd 2025) - audio.zip"
     )
     assert by_key["1001|supplement"].rel_path == (
-        "tidy_testing_in_action_second_edition/Tidy Testing in Action, Second Edition - code.zip"
+        "tidy_testing_in_action_second_edition_2024/Tidy Testing in Action, Second Edition (2024, upd 2025) - code.zip"
     )
-    # Downloads both EPUB and EPUB3 when both are offered
+    # Downloads both EPUB and EPUB3 with MEAP tag
     assert by_key["2002|epub"].source_format == "EPUB"
+    assert by_key["2002|epub"].rel_path == "agents_and_tools_meap/Agents & Tools - A Field Guide (MEAP v12, 2026).epub"
     assert by_key["2002|epub3"].source_format == "EPUB3"
-    assert by_key["2002|epub3"].rel_path == "agents_and_tools/Agents & Tools - A Field Guide (EPUB3).epub"
+    assert by_key["2002|epub3"].rel_path == (
+        "agents_and_tools_meap/Agents & Tools - A Field Guide (MEAP v12, 2026) (EPUB3).epub"
+    )
     # GitHub code link recorded as link, not download
     assert by_key["2002|supplement"].action == "link"
     assert by_key["2002|supplement"].rel_path == ""
     # .7z supplement preserves extension
-    assert by_key["3003|supplement"].rel_path == "tiny_shell_projects_cx/Tiny Shell Projects - code.7z"
-    # Video S3 code archive is included
+    assert by_key["3003|supplement"].rel_path == (
+        "tiny_shell_projects_cx_meap/Tiny Shell Projects (MEAP v7, 2025) - code.7z"
+    )
+    # Video S3 code archive included (no year)
     assert by_key["machine_learning_in_motion|supplement"].action == "download"
     assert by_key["machine_learning_in_motion|supplement"].rel_path == (
         "machine_learning_in_motion/Machine Learning in Motion - code.zip"
     )
 
 
-def test_plan_skip_existing_and_meap_update(tmp_path: Path) -> None:
+def test_plan_skip_existing_rename_and_meap_update(tmp_path: Path) -> None:
     items = enrich_with_catalog(parse_bookshelf(SAMPLE_BOOKSHELF_HTML), SAMPLE_CATALOG)
 
-    existing_pdf = tmp_path / "tidy_testing_in_action_second_edition" / "Tidy Testing in Action, Second Edition.pdf"
-    _write_valid_pdf(existing_pdf)
+    # Pre-existing valid PDF tracked at old un-yeared path
+    old_pdf = tmp_path / "tidy_testing_in_action_second_edition" / "Tidy Testing in Action, Second Edition.pdf"
+    _write_valid_pdf(old_pdf)
 
-    old_meap_pdf = tmp_path / "agents_and_tools" / "Agents & Tools - A Field Guide.pdf"
+    # Tracked MEAP book at older version v11
+    old_meap_pdf = tmp_path / "agents_and_tools_meap" / "Agents & Tools - A Field Guide (MEAP v11, 2026).pdf"
     _write_valid_pdf(old_meap_pdf)
     manifest = {
+        "1001|pdf": {
+            "status": "present",
+            "file": "tidy_testing_in_action_second_edition/Tidy Testing in Action, Second Edition.pdf",
+            "version": "",
+        },
         "2002|pdf": {
             "status": "present",
-            "file": "agents_and_tools/Agents & Tools - A Field Guide.pdf",
+            "file": "agents_and_tools_meap/Agents & Tools - A Field Guide (MEAP v11, 2026).pdf",
             "version": "MEAP v11 (2026-06-01)",
-        }
+        },
     }
 
-    plan_no_update = build_plan(items, manifest=manifest, library_dir=tmp_path, update=False)
-    by_key = {p.manifest_key: p for p in plan_no_update}
-    assert by_key["1001|pdf"].action == "skip"
-    assert by_key["1001|pdf"].existing_untracked is True
-    assert by_key["2002|pdf"].action == "skip"
+    plan_rename = build_plan(items, manifest=manifest, library_dir=tmp_path, rename_existing=True, update=False)
+    by_key = {p.manifest_key: p for p in plan_rename}
+    assert by_key["1001|pdf"].action == "rename"
+    assert by_key["1001|pdf"].old_rel_path == "tidy_testing_in_action_second_edition/Tidy Testing in Action, Second Edition.pdf"
+    assert by_key["1001|pdf"].rel_path == (
+        "tidy_testing_in_action_second_edition_2024/Tidy Testing in Action, Second Edition (2024, upd 2025).pdf"
+    )
+    assert by_key["2002|pdf"].action == "rename"
 
     plan_update = build_plan(items, manifest=manifest, library_dir=tmp_path, update=True)
     by_key_upd = {p.manifest_key: p for p in plan_update}
     assert by_key_upd["2002|pdf"].action == "update"
     assert by_key_upd["2002|pdf"].old_version == "MEAP v11 (2026-06-01)"
-    assert by_key_upd["2002|pdf"].version == "MEAP v12 (2026-07-14)"
+    assert by_key_upd["2002|pdf"].old_rel_path == "agents_and_tools_meap/Agents & Tools - A Field Guide (MEAP v11, 2026).pdf"
+    assert by_key_upd["2002|pdf"].rel_path == "agents_and_tools_meap/Agents & Tools - A Field Guide (MEAP v12, 2026).pdf"
+
+
+def test_cli_rename_existing_and_meap_update_preserves_old(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("JSESSIONID=TESTVAL\n", encoding="utf-8")
+    lib_dir = tmp_path / "library"
+
+    # Existing downloaded file at old un-yeared path
+    old_pdf = lib_dir / "tidy_testing_in_action_second_edition" / "Tidy Testing in Action, Second Edition.pdf"
+    _write_valid_pdf(old_pdf)
+    orig_hash = sha256_file(old_pdf)
+
+    # Existing MEAP v11 file that will be updated to MEAP v12
+    old_meap = lib_dir / "agents_and_tools_meap" / "Agents & Tools - A Field Guide (MEAP v11, 2026).pdf"
+    _write_valid_pdf(old_meap, body=b"v11 payload\n")
+
+    manifest = {
+        "store": "manning",
+        "files": {
+            "1001|pdf": {
+                "status": "present",
+                "file": "tidy_testing_in_action_second_edition/Tidy Testing in Action, Second Edition.pdf",
+                "sha256": orig_hash,
+                "version": "",
+            },
+            "2002|pdf": {
+                "status": "present",
+                "file": "agents_and_tools_meap/Agents & Tools - A Field Guide (MEAP v11, 2026).pdf",
+                "sha256": sha256_file(old_meap),
+                "version": "MEAP v11 (2026-06-01)",
+            },
+        },
+    }
+    (lib_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    monkeypatch.setattr(ManningClient, "fetch_bookshelf", lambda self: SAMPLE_BOOKSHELF_HTML)
+    monkeypatch.setattr(ManningClient, "fetch_catalog", lambda self: SAMPLE_CATALOG)
+
+    def fake_download(self, url: str, dest_part: Path, *, progress: bool = False) -> tuple[int, str | None]:
+        _write_valid_pdf(dest_part, body=b"v12 payload\n")
+        return dest_part.stat().st_size, ".pdf"
+
+    monkeypatch.setattr(ManningClient, "download_file", fake_download)
+
+    rc = cli.main([
+        "-c", str(cookie_file),
+        "-l", str(lib_dir),
+        "-f", "pdf",
+        "-k", "1001",
+        "-k", "2002",
+        "--rename-existing",
+        "--update",
+        "--delay", "0",
+    ])
+    assert rc == 0
+
+    new_pdf = lib_dir / "tidy_testing_in_action_second_edition_2024" / "Tidy Testing in Action, Second Edition (2024, upd 2025).pdf"
+    assert new_pdf.is_file()
+    assert not old_pdf.exists()
+    assert not (lib_dir / "tidy_testing_in_action_second_edition").exists()
+    assert sha256_file(new_pdf) == orig_hash
+
+    new_meap = lib_dir / "agents_and_tools_meap" / "Agents & Tools - A Field Guide (MEAP v12, 2026).pdf"
+    assert new_meap.is_file()
+    assert old_meap.is_file()  # Prior MEAP v11 preserved alongside v12
+
+    updated_manifest = json.loads((lib_dir / "manifest.json").read_text(encoding="utf-8"))["files"]
+    assert updated_manifest["1001|pdf"]["published_date"] == "2024-05-02"
+    assert updated_manifest["1001|pdf"]["last_updated"] == "2025-11-02"
+    assert updated_manifest["1001|pdf"]["version"] == "2025-11-02"
+    assert updated_manifest["2002|pdf"]["version"] == "MEAP v12 (2026-07-14)"
+    assert updated_manifest["2002|pdf"]["archived_files"] == [
+        "agents_and_tools_meap/Agents & Tools - A Field Guide (MEAP v11, 2026).pdf"
+    ]
+    assert cli.main(["-l", str(lib_dir), "--verify-only"]) == 0
+
+
+def test_cli_check_updates_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("JSESSIONID=TESTVAL\n", encoding="utf-8")
+    lib_dir = tmp_path / "library"
+
+    monkeypatch.setattr(ManningClient, "fetch_bookshelf", lambda self: SAMPLE_BOOKSHELF_HTML)
+    monkeypatch.setattr(ManningClient, "fetch_catalog", lambda self: SAMPLE_CATALOG)
+
+    rc = cli.main(["-c", str(cookie_file), "-l", str(lib_dir), "--check-updates", "--delay", "0"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Release years (3 books):" in out
+    assert "Active MEAPs (2):" in out
+    assert "Agents & Tools: A Field Guide: MEAP v12 (2026-07-14) -> NOT DOWNLOADED" in out
+    assert "Tidy Testing in Action, Third Edition" in out
 
 
 def test_validators_and_isbn_extraction(tmp_path: Path) -> None:
@@ -347,19 +478,20 @@ def test_cli_dry_run_and_verify_only(tmp_path: Path, monkeypatch: pytest.MonkeyP
     lib_dir = tmp_path / "library"
 
     monkeypatch.setattr(ManningClient, "fetch_bookshelf", lambda self: SAMPLE_BOOKSHELF_HTML)
+    monkeypatch.setattr(ManningClient, "fetch_catalog", lambda self: SAMPLE_CATALOG)
 
-    rc = cli.main(["-c", str(cookie_file), "-l", str(lib_dir), "--dry-run"])
+    rc = cli.main(["-c", str(cookie_file), "-l", str(lib_dir), "--dry-run", "--delay", "0"])
     assert rc == 0
     assert not lib_dir.exists()
 
-    pdf = lib_dir / "tidy_testing_in_action_second_edition" / "Tidy Testing in Action, Second Edition.pdf"
+    pdf = lib_dir / "tidy_testing_in_action_second_edition_2024" / "Tidy Testing in Action, Second Edition (2024, upd 2025).pdf"
     _write_valid_pdf(pdf)
     manifest = {
         "store": "manning",
         "files": {
             "1001|pdf": {
                 "status": "present",
-                "file": "tidy_testing_in_action_second_edition/Tidy Testing in Action, Second Edition.pdf",
+                "file": "tidy_testing_in_action_second_edition_2024/Tidy Testing in Action, Second Edition (2024, upd 2025).pdf",
                 "sha256": sha256_file(pdf),
             }
         },
@@ -367,6 +499,9 @@ def test_cli_dry_run_and_verify_only(tmp_path: Path, monkeypatch: pytest.MonkeyP
     (lib_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     assert verify_library(lib_dir, manifest["files"]) == [
-        {"file": "tidy_testing_in_action_second_edition/Tidy Testing in Action, Second Edition.pdf", "status": "ok"}
+        {
+            "file": "tidy_testing_in_action_second_edition_2024/Tidy Testing in Action, Second Edition (2024, upd 2025).pdf",
+            "status": "ok",
+        }
     ]
     assert cli.main(["-l", str(lib_dir), "--verify-only"]) == 0

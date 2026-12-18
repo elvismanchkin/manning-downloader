@@ -13,7 +13,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .client import ManningAuthError, ManningBlockedError, ManningClient, load_jsessionid
-from .parser import ALL_FORMATS, PlanEntry, build_plan, enrich_with_catalog, parse_bookshelf
+from .parser import (
+    ALL_FORMATS,
+    LibraryItem,
+    PlanEntry,
+    build_plan,
+    enrich_with_catalog,
+    item_release_year,
+    item_version_string,
+    parse_bookshelf,
+)
 from .validator import detect_file_type, extract_epub_isbns, sha256_file, validate_file, verify_library
 
 
@@ -48,19 +57,61 @@ def _save_manifest(manifest_path: Path, entries: dict[str, dict]) -> None:
     )
 
 
-def _archive_old_file(full_path: Path, old_version: str) -> Path | None:
-    if not full_path.is_file():
-        return None
-    tag = re.sub(r"[^A-Za-z0-9._-]+", "_", old_version).strip("_") or "prev"
-    suffixes = ".tar.gz" if full_path.name.endswith(".tar.gz") else full_path.suffix
-    stem = full_path.name[: -len(suffixes)] if suffixes else full_path.name
-    archived = full_path.with_name(f"{stem} ({tag}){suffixes}")
+def _prune_empty_dir(directory: Path, stop_at: Path) -> None:
+    try:
+        resolved_stop = stop_at.resolve()
+        cur = directory
+        while cur.is_dir() and cur.resolve() != resolved_stop:
+            if any(cur.iterdir()):
+                break
+            cur.rmdir()
+            cur = cur.parent
+    except OSError:
+        pass
+
+
+def _unique_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    suffixes = ".tar.gz" if path.name.endswith(".tar.gz") else path.suffix
+    stem = path.name[: -len(suffixes)] if suffixes else path.name
     counter = 2
-    while archived.exists():
-        archived = full_path.with_name(f"{stem} ({tag}_{counter}){suffixes}")
+    while True:
+        candidate = path.with_name(f"{stem} ({counter}){suffixes}")
+        if not candidate.exists():
+            return candidate
         counter += 1
-    os.replace(full_path, archived)
-    return archived
+
+
+def _archive_old_file(
+    old_path: Path,
+    new_path: Path,
+    old_version: str,
+    library_dir: Path,
+) -> Path | None:
+    """Preserve prior version alongside new_path when --update replaces a file."""
+    if not old_path.is_file():
+        return None
+
+    # Same target filename -> rename old file with its version/date tag before replacing.
+    if old_path.resolve() == new_path.resolve():
+        tag = re.sub(r"[^A-Za-z0-9._-]+", "_", old_version).strip("_") or "prev"
+        suffixes = ".tar.gz" if old_path.name.endswith(".tar.gz") else old_path.suffix
+        stem = old_path.name[: -len(suffixes)] if suffixes else old_path.name
+        archived = _unique_path(old_path.with_name(f"{stem} ({tag}){suffixes}"))
+        os.replace(old_path, archived)
+        return archived
+
+    # Different folder (e.g. MEAP folder -> finalized <slug>_<year> folder): keep history together.
+    if old_path.parent.resolve() != new_path.parent.resolve():
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        archived = _unique_path(new_path.parent / old_path.name)
+        os.replace(old_path, archived)
+        _prune_empty_dir(old_path.parent, library_dir)
+        return archived
+
+    # Same folder, distinct filename (e.g. MEAP v12 vs MEAP v13): keep old file in place.
+    return old_path
 
 
 def _record_entry(
@@ -69,11 +120,25 @@ def _record_entry(
     library_dir: Path,
     status: str,
     valid: bool | None,
+    *,
+    archived_rel: str | None = None,
+    rehash: bool = True,
 ) -> None:
     prev = entries.get(entry.manifest_key, {})
     full_path = (library_dir / entry.rel_path) if entry.rel_path else None
     is_present = bool(full_path and status == "present" and full_path.is_file())
-    entries[entry.manifest_key] = {
+    archived = list(prev.get("archived_files") or [])
+    if archived_rel and archived_rel not in archived:
+        archived.append(archived_rel)
+
+    if is_present and full_path:
+        size = full_path.stat().st_size
+        digest = sha256_file(full_path) if (rehash or not prev.get("sha256")) else prev["sha256"]
+    else:
+        size = 0
+        digest = ""
+
+    record = {
         "store": "manning",
         "id": entry.item_id,
         "isbn": entry.isbn or prev.get("isbn") or "",
@@ -83,17 +148,37 @@ def _record_entry(
         "format": entry.format,
         "source_format": entry.source_format,
         "file": entry.rel_path,
-        "bytes": full_path.stat().st_size if is_present and full_path else 0,
-        "sha256": sha256_file(full_path) if is_present and full_path else "",
+        "bytes": size,
+        "sha256": digest,
         "valid": valid,
         "status": status,
         "drm": "watermarked",
-        "version": entry.version,
+        "published_date": entry.published_date or prev.get("published_date") or "",
+        "last_updated": entry.last_updated or prev.get("last_updated") or "",
+        "meap_start": entry.meap_start or prev.get("meap_start") or "",
+        "version": entry.version or prev.get("version") or "",
         "meap": entry.meap,
         "url": entry.url,
         "added": prev.get("added") or _now_iso(),
         "updated": _now_iso(),
     }
+    if archived:
+        record["archived_files"] = archived
+    entries[entry.manifest_key] = record
+
+
+def _backfill_manifest_metadata(row: dict, entry: PlanEntry) -> None:
+    """Fill missing metadata fields on an already-present manifest entry without masking real version diffs."""
+    if not row.get("isbn") and entry.isbn:
+        row["isbn"] = entry.isbn
+    if not row.get("published_date") and entry.published_date:
+        row["published_date"] = entry.published_date
+    if not row.get("last_updated") and entry.last_updated:
+        row["last_updated"] = entry.last_updated
+    if not row.get("meap_start") and entry.meap_start:
+        row["meap_start"] = entry.meap_start
+    if not row.get("version") and entry.version:
+        row["version"] = entry.version
 
 
 def _parse_formats(raw_formats: list[str] | None) -> list[str]:
@@ -112,6 +197,68 @@ def _parse_formats(raw_formats: list[str] | None) -> list[str]:
             if fmt not in parsed:
                 parsed.append(fmt)
     return parsed or list(ALL_FORMATS)
+
+
+def _print_update_report(items: list[LibraryItem], manifest: dict[str, dict]) -> None:
+    books = [it for it in items if it.kind == "book" and it.id is not None]
+    years = Counter(item_release_year(b) or "unknown" for b in books)
+    year_summary = ", ".join(f"{yr}: {cnt}" for yr, cnt in sorted(years.items(), reverse=True))
+    print(f"\nRelease years ({len(books)} books): {year_summary}")
+
+    by_book_manifest: dict[str, list[dict]] = {}
+    for row in manifest.values():
+        if row.get("status") == "present":
+            by_book_manifest.setdefault(str(row.get("id")), []).append(row)
+
+    meaps = [b for b in books if b.is_meap]
+    print(f"\nActive MEAPs ({len(meaps)}):")
+    if not meaps:
+        print("  (none)")
+    for b in meaps:
+        remote_ver = item_version_string(b)
+        local_rows = by_book_manifest.get(str(b.id), [])
+        local_vers = sorted({r.get("version") or "(unversioned)" for r in local_rows})
+        if not local_rows:
+            state = "NOT DOWNLOADED"
+        elif all(r.get("version") == remote_ver for r in local_rows):
+            state = "UP TO DATE"
+        else:
+            state = f"UPDATE AVAILABLE (local: {', '.join(local_vers)})"
+        cancel_note = " [CANCELED]" if b.cancelled else ""
+        print(f"  - ({b.id}) {b.title}{cancel_note}: {remote_ver} -> {state}")
+
+    graduated: list[tuple[LibraryItem, str, str]] = []
+    book_updates: list[tuple[LibraryItem, str, str]] = []
+    for b in books:
+        if b.is_meap:
+            continue
+        remote_ver = item_version_string(b)
+        if not remote_ver:
+            continue
+        local_rows = by_book_manifest.get(str(b.id), [])
+        local_vers = sorted({r.get("version") for r in local_rows if r.get("version")})
+        if not local_vers:
+            continue
+        if any(v.startswith("MEAP") for v in local_vers):
+            graduated.append((b, ", ".join(local_vers), remote_ver))
+        elif any(v != remote_ver for v in local_vers):
+            book_updates.append((b, ", ".join(local_vers), remote_ver))
+
+    if graduated:
+        print(f"\nMEAPs now finalized ({len(graduated)}):")
+        for b, old_v, new_v in graduated:
+            print(f"  - ({b.id}) {b.title}: {old_v} -> final ({new_v})")
+
+    if book_updates:
+        print(f"\nPublished books with newer update date ({len(book_updates)}):")
+        for b, old_v, new_v in book_updates:
+            print(f"  - ({b.id}) {b.title}: {old_v} -> {new_v}")
+
+    newer_unowned = [b for b in books if b.next_edition and not b.next_edition_owned]
+    if newer_unowned:
+        print(f"\nNewer editions available on Manning (not owned, {len(newer_unowned)}):")
+        for b in newer_unowned:
+            print(f"  - {b.title} -> {b.next_edition_title or b.next_edition} (id={b.next_edition})")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -143,7 +290,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--flat",
         action="store_true",
-        help="Store all files directly in library-path instead of per-book <book_slug>/ folders.",
+        help="Store all files directly in library-path instead of per-book folders.",
+    )
+    parser.add_argument(
+        "--no-year",
+        action="store_true",
+        help="Omit release/update year and MEAP version tags from folder and file names.",
     )
     parser.add_argument(
         "--skip-existing",
@@ -160,17 +312,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fetch-catalog",
         action="store_true",
-        help="Also query Manning's public catalog endpoint for extra ISBN/update metadata (off by default).",
+        default=True,
+        help="Fetch Manning's public catalog for release/update years, ISBNs, and next editions (default: on).",
+    )
+    parser.add_argument(
+        "--no-fetch-catalog",
+        dest="fetch_catalog",
+        action="store_false",
+        help="Skip Manning's public catalog endpoint.",
     )
     parser.add_argument(
         "--update",
         action="store_true",
-        help="Re-download books whose MEAP version or catalog date changed (archives prior copy).",
+        help="Re-download books whose MEAP version or catalog update date changed (keeps prior copy).",
+    )
+    parser.add_argument(
+        "--rename-existing",
+        action="store_true",
+        help="Rename already-downloaded folders/files in place to match current year/MEAP naming without re-downloading.",
+    )
+    parser.add_argument(
+        "--check-updates",
+        action="store_true",
+        help="Report release years, active MEAP versions, available updates, and newer editions without downloading.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview bookshelf and planned downloads without writing files or manifest.json.",
+        help="Preview bookshelf and planned actions without writing files or manifest.json.",
     )
     parser.add_argument(
         "-k", "--book",
@@ -263,6 +432,11 @@ def run(args: argparse.Namespace) -> int:
     )
 
     manifest = _load_manifest(manifest_path)
+
+    if args.check_updates:
+        _print_update_report(items, manifest)
+        return 0
+
     plan = build_plan(
         items,
         formats=formats,
@@ -272,11 +446,14 @@ def run(args: argparse.Namespace) -> int:
         plain_epub=args.plain_epub,
         skip_existing=args.skip_existing,
         update=args.update,
+        rename_existing=args.rename_existing,
+        include_year=not args.no_year,
         book_filters=args.books,
     )
 
     action_counts = Counter(p.action for p in plan)
     fmt_counts = Counter(p.format for p in plan if p.action != "link")
+    renames = [p for p in plan if p.action == "rename"]
     todo = [p for p in plan if p.action in ("download", "update")]
     if args.max_downloads is not None:
         todo = todo[: args.max_downloads]
@@ -284,7 +461,7 @@ def run(args: argparse.Namespace) -> int:
     print(
         "Plan: "
         + ", ".join(f"{n} {k}" for k, n in sorted(action_counts.items()))
-        + f" | this run: {len(todo)} file(s)"
+        + f" | this run: {len(todo)} download(s), {len(renames)} rename(s)"
     )
     if fmt_counts:
         print(
@@ -296,6 +473,9 @@ def run(args: argparse.Namespace) -> int:
         for p in plan:
             tag = p.action.upper()
             target = p.rel_path or p.url
+            if p.action == "rename":
+                print(f"  [{tag:8s}] ({p.item_id}) {p.old_rel_path} -> {target}")
+                continue
             extra = f" [{p.version}]" if p.version else ""
             if p.action == "update":
                 extra = f" [{p.old_version} -> {p.version}]"
@@ -318,9 +498,25 @@ def run(args: argparse.Namespace) -> int:
         elif p.action == "skip":
             if p.existing_untracked:
                 _record_entry(manifest, p, library_dir, status="present", valid=True)
-            elif p.manifest_key in manifest and not manifest[p.manifest_key].get("isbn") and p.isbn:
-                manifest[p.manifest_key]["isbn"] = p.isbn
+            elif p.manifest_key in manifest:
+                _backfill_manifest_metadata(manifest[p.manifest_key], p)
+
+    renamed = 0
+    for entry in renames:
+        old_path = library_dir / entry.old_rel_path
+        new_path = library_dir / entry.rel_path
+        if not old_path.is_file():
+            continue
+        if old_path.resolve() != new_path.resolve():
+            new_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(old_path, new_path)
+            _prune_empty_dir(old_path.parent, library_dir)
+        _record_entry(manifest, entry, library_dir, status="present", valid=True, rehash=False)
+        renamed += 1
+
     _save_manifest(manifest_path, manifest)
+    if renamed:
+        print(f"Renamed {renamed} existing file(s) in place.")
 
     downloaded = 0
     failed: list[PlanEntry] = []
@@ -358,7 +554,6 @@ def run(args: argparse.Namespace) -> int:
             part_path.unlink(missing_ok=True)
 
         if ok:
-            # Adjust extension for audio downloads if server sent mp3/m4b instead of zip.
             if entry.format == "audio":
                 actual_ext = cd_ext if cd_ext in {".zip", ".mp3", ".m4b"} else (
                     f".{detected_type}" if detected_type in {"zip", "mp3", "m4b"} else None
@@ -367,10 +562,14 @@ def run(args: argparse.Namespace) -> int:
                     final_path = final_path.with_suffix(actual_ext)
                     entry.rel_path = final_path.relative_to(library_dir).as_posix()
 
-            if entry.action == "update" and final_path.is_file():
-                archived = _archive_old_file(final_path, entry.old_version)
-                if archived:
-                    print(f"  Archived previous version -> {archived.name}")
+            archived_rel: str | None = None
+            if entry.action == "update":
+                old_source = (library_dir / entry.old_rel_path) if entry.old_rel_path else final_path
+                archived = _archive_old_file(old_source, final_path, entry.old_version, library_dir)
+                if archived and archived.is_file():
+                    archived_rel = archived.relative_to(library_dir).as_posix()
+                    print(f"  Preserved previous version -> {archived_rel}")
+
             final_path.parent.mkdir(parents=True, exist_ok=True)
             os.replace(part_path, final_path)
 
@@ -385,7 +584,14 @@ def run(args: argparse.Namespace) -> int:
                         if other.item_id == entry.item_id and not other.isbn:
                             other.isbn = entry.isbn
 
-            _record_entry(manifest, entry, library_dir, status="present", valid=True)
+            _record_entry(
+                manifest,
+                entry,
+                library_dir,
+                status="present",
+                valid=True,
+                archived_rel=archived_rel,
+            )
             downloaded += 1
         else:
             part_path.unlink(missing_ok=True)
@@ -402,7 +608,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _print_notices(
-    items: list,
+    items: list[LibraryItem],
     plan: list[PlanEntry],
     failed: list[PlanEntry],
     *,

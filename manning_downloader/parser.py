@@ -19,6 +19,7 @@ _DOWNLOAD_RE = re.compile(r"productId=(\d+)&(?:amp;)?downloadFormat=(\w+)", re.I
 _MEAP_RE = re.compile(r"version:\s*(\d+),\s*last updated:\s*([\d-]+)", re.IGNORECASE)
 _SLUG_RE = re.compile(r"/(?:books|livevideo)/([^/?#]+)")
 _ARCHIVE_EXT_RE = re.compile(r"(\.tar\.gz|\.tgz|\.zip|\.7z)$", re.IGNORECASE)
+_YEAR_RE = re.compile(r"^(\d{4})")
 
 
 @dataclass
@@ -38,7 +39,10 @@ class LibraryItem:
     audio_url: str | None = None
     in_catalog: bool = False
     isbn: str | None = None
+    published_date: str | None = None
+    expected_publish_date: str | None = None
     last_updated: str | None = None
+    meap_start: str | None = None
     subtitle: str | None = None
     tags: list[str] = field(default_factory=list)
     next_edition: int | None = None
@@ -51,7 +55,7 @@ class LibraryItem:
 
 @dataclass
 class PlanEntry:
-    action: str  # "download" | "skip" | "update" | "link"
+    action: str  # "download" | "skip" | "update" | "rename" | "link"
     item_id: int | str
     format: str  # "pdf" | "epub" | "epub3" | "kindle" | "audio" | "supplement"
     source_format: str  # "PDF" | "EPUB" | "EPUB3" | "KINDLE" | "AUDIO" | "CODE"
@@ -63,7 +67,11 @@ class PlanEntry:
     isbn: str | None
     version: str
     meap: str  # "" | "meap" | "cancelled"
+    published_date: str = ""
+    last_updated: str = ""
+    meap_start: str = ""
     old_version: str = ""
+    old_rel_path: str = ""
     existing_untracked: bool = False
 
     @property
@@ -73,6 +81,13 @@ class PlanEntry:
 
 def _clean_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _extract_year(date_str: str | None) -> str:
+    if not date_str:
+        return ""
+    match = _YEAR_RE.match(date_str.strip())
+    return match.group(1) if match else ""
 
 
 def _extract_authors(row: Tag) -> str:
@@ -196,7 +211,7 @@ def parse_bookshelf(html: str) -> list[LibraryItem]:
 
 
 def enrich_with_catalog(items: list[LibraryItem], catalog: list[dict]) -> list[LibraryItem]:
-    """Attach public catalog metadata (ISBN, lastSignificantDate, nextEdition) by product ID."""
+    """Attach public catalog metadata (ISBN, dates, nextEdition) by product ID."""
     by_id: dict[int, dict] = {}
     for product in catalog:
         pid = product.get("id")
@@ -215,9 +230,14 @@ def enrich_with_catalog(items: list[LibraryItem], catalog: list[dict]) -> list[L
         if prod:
             copy.in_catalog = True
             copy.isbn = normalize_isbn13(prod.get("isbn"))
-            raw_date = prod.get("lastSignificantDate")
-            if raw_date:
-                copy.last_updated = str(raw_date)[:10]
+            if prod.get("publishedDate"):
+                copy.published_date = str(prod["publishedDate"])[:10]
+            if prod.get("expectedPublishDate"):
+                copy.expected_publish_date = str(prod["expectedPublishDate"])[:10]
+            if prod.get("lastSignificantDate"):
+                copy.last_updated = str(prod["lastSignificantDate"])[:10]
+            if prod.get("meapStart"):
+                copy.meap_start = str(prod["meapStart"])[:10]
             copy.subtitle = prod.get("subtitle") or None
             copy.tags = [str(t) for t in (prod.get("tags") or []) if t]
             next_ed = prod.get("nextEdition")
@@ -234,11 +254,64 @@ def enrich_with_catalog(items: list[LibraryItem], catalog: list[dict]) -> list[L
     return enriched
 
 
-def slugify_folder(item: LibraryItem) -> str:
-    """Return lowercase_underscore folder name matching the local library convention."""
+def item_release_year(item: LibraryItem) -> str:
+    """Return the primary 4-digit release year for a published item, or empty string."""
+    return (
+        _extract_year(item.published_date)
+        or _extract_year(item.last_updated)
+        or _extract_year(item.expected_publish_date)
+    )
+
+
+def item_version_string(item: LibraryItem) -> str:
+    """Canonical version string stored in manifest.json and compared for --update."""
+    if item.is_meap:
+        if item.meap_version is not None:
+            if item.meap_updated:
+                return f"MEAP v{item.meap_version} ({item.meap_updated})"
+            return f"MEAP v{item.meap_version}"
+        return f"MEAP ({item.meap_updated or item.last_updated or ''})".rstrip(" ()")
+    return item.last_updated or item.published_date or ""
+
+
+def item_filename_tag(item: LibraryItem) -> str:
+    """Human-readable year/MEAP tag appended to filenames, e.g. '(2024)', '(2024, upd 2025)', '(MEAP v12, 2026)'."""
+    if item.is_meap:
+        meap_yr = (
+            _extract_year(item.meap_updated)
+            or _extract_year(item.last_updated)
+            or _extract_year(item.expected_publish_date)
+            or _extract_year(item.meap_start)
+        )
+        if item.meap_version is not None and meap_yr:
+            return f"(MEAP v{item.meap_version}, {meap_yr})"
+        if item.meap_version is not None:
+            return f"(MEAP v{item.meap_version})"
+        if meap_yr:
+            return f"(MEAP, {meap_yr})"
+        return "(MEAP)"
+
+    rel_yr = item_release_year(item)
+    upd_yr = _extract_year(item.last_updated)
+    if rel_yr and upd_yr and upd_yr > rel_yr:
+        return f"({rel_yr}, upd {upd_yr})"
+    if rel_yr:
+        return f"({rel_yr})"
+    return ""
+
+
+def slugify_folder(item: LibraryItem, *, include_year: bool = True) -> str:
+    """Return lowercase_underscore folder name, suffixed with release year or _meap when available."""
     raw = (item.slug or item.title or f"book_{item.id or 'unknown'}").lower()
-    normalized = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
-    return normalized or f"book_{item.id or 'unknown'}"
+    normalized = re.sub(r"[^a-z0-9]+", "_", raw).strip("_") or f"book_{item.id or 'unknown'}"
+    if not include_year:
+        return normalized
+    if item.is_meap:
+        return f"{normalized}_meap"
+    rel_yr = item_release_year(item)
+    if rel_yr:
+        return f"{normalized}_{rel_yr}"
+    return normalized
 
 
 def safe_filename(title: str) -> str:
@@ -265,7 +338,8 @@ def is_downloadable_code_url(url: str) -> bool:
 def _matches_filter(item: LibraryItem, filters: list[str] | None) -> bool:
     if not filters:
         return True
-    folder = slugify_folder(item)
+    folder_plain = slugify_folder(item, include_year=False)
+    folder_year = slugify_folder(item, include_year=True)
     title_low = item.title.lower()
     slug_low = (item.slug or "").lower()
     id_str = str(item.id) if item.id is not None else ""
@@ -273,7 +347,7 @@ def _matches_filter(item: LibraryItem, filters: list[str] | None) -> bool:
         f = raw.strip().lower()
         if not f:
             continue
-        if f == id_str or f == slug_low or f == folder or f in title_low:
+        if f in (id_str, slug_low, folder_plain, folder_year) or f in title_low:
             return True
     return False
 
@@ -288,17 +362,20 @@ def build_plan(
     plain_epub: bool = False,
     skip_existing: bool = True,
     update: bool = False,
+    rename_existing: bool = False,
+    include_year: bool = True,
     book_filters: list[str] | None = None,
 ) -> list[PlanEntry]:
-    """Produce ordered download/skip/update/link actions for owned books."""
+    """Produce ordered download/skip/update/rename/link actions for owned items."""
     manifest = manifest or {}
     requested = [f.lower() for f in formats if f.lower() in ALL_FORMATS]
     ordered_formats = [f for f in ALL_FORMATS if f in requested]
 
     taken_files: dict[str, str] = {}
-    for key, row in manifest.items():
-        if row.get("file"):
-            taken_files[row["file"]] = key
+    if not rename_existing:
+        for key, row in manifest.items():
+            if row.get("file"):
+                taken_files[row["file"]] = key
 
     plan_items = [
         it for it in items
@@ -311,8 +388,8 @@ def build_plan(
     folder_owner: dict[str, int | str] = {}
     item_folder: dict[int | str, str] = {}
     for it in plan_items:
-        item_key: int | str = it.id if it.id is not None else slugify_folder(it)
-        base_folder = slugify_folder(it)
+        item_key: int | str = it.id if it.id is not None else slugify_folder(it, include_year=False)
+        base_folder = slugify_folder(it, include_year=include_year)
         if base_folder in folder_owner and folder_owner[base_folder] != item_key:
             folder_name = f"{base_folder}_{item_key}"
         else:
@@ -324,12 +401,11 @@ def build_plan(
     plan: list[PlanEntry] = []
 
     for item in plan_items:
-        item_key = item.id if item.id is not None else slugify_folder(item)
+        item_key = item.id if item.id is not None else slugify_folder(item, include_year=False)
         stem = safe_filename(item.title)
-        if item.is_meap and item.meap_version is not None:
-            version = f"MEAP v{item.meap_version} ({item.meap_updated or ''})".strip()
-        else:
-            version = item.last_updated or ""
+        tag = item_filename_tag(item) if include_year else ""
+        tagged_stem = f"{stem} {tag}" if tag else stem
+        version = item_version_string(item)
         meap_state = "cancelled" if item.cancelled else ("meap" if item.is_meap else "")
 
         for fmt in ordered_formats:
@@ -342,6 +418,7 @@ def build_plan(
             key = f"{item_key}|{fmt}"
             action = "download"
             old_version = ""
+            old_rel_path = ""
             existing_untracked = False
 
             if fmt == "supplement":
@@ -362,46 +439,61 @@ def build_plan(
                             isbn=item.isbn,
                             version=version,
                             meap=meap_state,
+                            published_date=item.published_date or "",
+                            last_updated=item.last_updated or "",
+                            meap_start=item.meap_start or "",
                         )
                     )
                     continue
                 ext_match = _ARCHIVE_EXT_RE.search(urlparse(url).path)
                 ext = ext_match.group(1).lower() if ext_match else ".zip"
-                filename = f"{stem} - code{ext}"
+                filename = f"{tagged_stem} - code{ext}"
             elif fmt == "audio":
                 assert item.audio_url is not None
                 url = item.audio_url
-                filename = f"{stem} - audio.zip"
+                filename = f"{tagged_stem} - audio.zip"
             elif fmt == "epub3":
                 url = f"{BASE_URL}/dashboard/download?productId={item.id}&downloadFormat=EPUB3"
-                filename = f"{stem} (EPUB3).epub"
+                filename = f"{tagged_stem} (EPUB3).epub"
             else:
                 url = f"{BASE_URL}/dashboard/download?productId={item.id}&downloadFormat={source_fmt}"
                 ext = {"pdf": ".pdf", "epub": ".epub", "kindle": ".mobi"}[fmt]
-                filename = f"{stem}{ext}"
+                filename = f"{tagged_stem}{ext}"
 
-            rel_path = filename if flat else f"{item_folder[item_key]}/{filename}"
+            canonical_rel = filename if flat else f"{item_folder[item_key]}/{filename}"
+            if canonical_rel in taken_files and taken_files[canonical_rel] != key:
+                p = Path(canonical_rel)
+                suffixes = "".join(p.suffixes) if canonical_rel.endswith(".tar.gz") else p.suffix
+                base_stem = p.name[: -len(suffixes)] if suffixes else p.name
+                new_name = f"{base_stem} ({item_key}){suffixes}"
+                canonical_rel = str(p.parent / new_name) if str(p.parent) != "." else new_name
 
+            rel_path = canonical_rel
             prev = manifest.get(key)
             if prev and prev.get("status") == "present" and prev.get("file"):
                 prev_rel = prev["file"]
                 prev_on_disk = library_dir is None or (library_dir / prev_rel).is_file()
                 if prev_on_disk:
-                    rel_path = prev_rel
+                    # Preserve actual extension for audio files (e.g. .mp3 / .m4b) when computing target name.
+                    if fmt == "audio":
+                        prev_ext = Path(prev_rel).suffix.lower()
+                        if prev_ext in {".zip", ".mp3", ".m4b"} and Path(canonical_rel).suffix.lower() != prev_ext:
+                            canonical_rel = Path(canonical_rel).with_suffix(prev_ext).as_posix()
+
                     prev_ver = prev.get("version") or ""
                     if update and version and prev_ver and version != prev_ver:
                         action = "update"
                         old_version = prev_ver
+                        old_rel_path = prev_rel
+                        rel_path = canonical_rel
+                    elif rename_existing and prev_rel != canonical_rel:
+                        action = "rename"
+                        old_rel_path = prev_rel
+                        rel_path = canonical_rel
                     else:
                         action = "skip"
+                        rel_path = prev_rel
             else:
-                if rel_path in taken_files and taken_files[rel_path] != key:
-                    p = Path(rel_path)
-                    suffixes = "".join(p.suffixes) if rel_path.endswith(".tar.gz") else p.suffix
-                    base_stem = p.name[: -len(suffixes)] if suffixes else p.name
-                    new_name = f"{base_stem} ({item_key}){suffixes}"
-                    rel_path = str(p.parent / new_name) if str(p.parent) != "." else new_name
-
                 if skip_existing and library_dir is not None:
                     candidates = [library_dir / rel_path]
                     if fmt == "audio":
@@ -430,7 +522,11 @@ def build_plan(
                     isbn=item.isbn,
                     version=version,
                     meap=meap_state,
+                    published_date=item.published_date or "",
+                    last_updated=item.last_updated or "",
+                    meap_start=item.meap_start or "",
                     old_version=old_version,
+                    old_rel_path=old_rel_path,
                     existing_untracked=existing_untracked,
                 )
             )
